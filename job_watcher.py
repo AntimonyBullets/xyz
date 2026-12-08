@@ -17,9 +17,18 @@ ASHBY = """
 ramp notion linear openai supabase deel retool zapier cohere perplexity mercury rippling vanta drata clay replit posthog sourcegraph modal harvey ashby airbyte hightouch census sierra decagon anysphere elevenlabs lovable n8n resend clerk convex neon watershed attio descript runway suno together fireworks baseten langchain llamaindex pinecone weaviate chroma qdrant cerebras groq lambda crusoe render railway fly planetscale turso upstash axiom honeycomb incident rootly raycast thebrowsercompany superhuman front pitch coda airplane hex metabase lightdash stainless inngest mintlify cursor windsurf cognition abridge ironclad lattice figure physicalintelligence skydio saronic hadrian valar
 """.split()
 
+
+INDIA = """inmobi glance pubmatic hackerrank hackerearth coinswitch coindcx upstox smallcase kuvera indmoney juspay payu m2p signzy idfy digio hyperverge leadsquared darwinbox lambdatest testsigma appsmith highlevel curefit healthifyme practo pharmeasy cardekho redbus ixigo makemytrip oyo treebo simplilearn scaler masai newtonschool testbook eruditus greatlearning pratilipi dailyhunt inshorts games24x7 probo zomato swiggy blinkit bigbasket myntra ajio firstcry boat purplle acko turtlemint zolve kreditbee moneyview stashfin fibe tekion thoughtspot sigmoid fractal tredence latentview tigeranalytics gramener mfine eka cure ofbusiness udaan zetwerk infra-market jumbotail agrostar dehaat ninjacart bijnis vyapar khatabook okcredit pazcare plum onecard scapia uni jupiter niyo open bankopen cashfree instamojo easebuzz zaggle perfios karza bureau finbox lendingkart capitalfloat indifi flexiloans neogrowth lentra nucleus finacle intain sarvam krutrim gnani uniphore yellowai haptik skit observeai exotel knowlarity ozonetel kaleyra route-mobile gupshup netcore moengage webengage clevertap mapmyindia ola krutrim olaelectric yulu bounce vogo zoomcar spinny carwale droom cleartrip yatra easemytrip zostel thrillophilia byjus vedantu physicswallah unacademy adda247 toppr codingninjas geeksforgeeks interviewbit pwskills sharechat moj kukufm pocketfm koo jiosaavn gaana wynk zee5 sonyliv mxplayer hotstar mpl dream11 winzo pokerbaazi rooter nazara sportskeeda fancode cricbuzz espncricinfo""".split()
+GREENHOUSE = list(dict.fromkeys(GREENHOUSE + INDIA))
+LEVER = list(dict.fromkeys(LEVER + INDIA))
+ASHBY = list(dict.fromkeys(ASHBY + INDIA))
+WORKABLE = list(dict.fromkeys(INDIA))
+# Workday format: tenant|wdN|site  (from the careers URL: <tenant>.<wdN>.myworkdayjobs.com/<site>)
+WORKDAY = """adobe|wd5|external_experienced walmart|wd5|WalmartExternal salesforce|wd12|External_Career_Site nvidia|wd5|NVIDIAExternalCareerSite mastercard|wd1|CorporateCareers dell|wd1|External workday|wd5|Workday paypal|wd1|jobs autodesk|wd1|Ext broadcom|wd1|External_Career qualcomm|wd12|External wf|wd1|WellsFargoJobs target|wd5|targetcareers capitalone|wd12|Capital_One thomsonreuters|wd5|External_Career_Site cadence|wd1|External_Careers micron|wd1|External lamresearch|wd1|LAMCareers kla|wd1|Search ebay|wd5|apply motorolasolutions|wd5|Careers synopsys|wd1|Synopsys amd|wd1|AMD""".split()
+
 # India-only filter: set to [] to see all locations
 LOCATIONS = ["india", "bengaluru", "bangalore", "hyderabad", "pune", "mumbai", "delhi",
-             "gurgaon", "gurugram", "noida", "chennai", "jaipur", "remote"]
+             "gurgaon", "gurugram", "noida", "chennai", "jaipur", "remote", "locations"]
 ROLE = re.compile(r"software|developer|full[- ]?stack|back[- ]?end|front[- ]?end|web|sde|swe|engineer|"
                   r"programmer|application|platform|devops|sre|mobile|android|ios|python|java|node|react|golang", re.I)
 DEV = re.compile(r"software|developer|full[- ]?stack|back[- ]?end|front[- ]?end|\bweb\b|\bsde\b|\bswe\b|"
@@ -49,6 +58,23 @@ def ab(s):
     for j in get(f"https://api.ashbyhq.com/posting-api/job-board/{s}")["jobs"]:
         yield j["title"], j["jobUrl"], j.get("location", "")
 
+def post(url, body):
+    req = urllib.request.Request(url, json.dumps(body).encode(),
+          {"User-Agent": "job-watcher/1.0", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r)
+def wk(s):
+    for j in get(f"https://apply.workable.com/api/v1/widget/accounts/{s}")["jobs"]:
+        yield j["title"], j["url"], ", ".join(x for x in (j.get("city"), j.get("country")) if x)
+def wd(s):
+    t, n, site = s.split("|")
+    base = f"https://{t}.{n}.myworkdayjobs.com"
+    for off in range(0, 60, 20):
+        d = post(f"{base}/wday/cxs/{t}/{site}/jobs",
+                 {"appliedFacets": {}, "limit": 20, "offset": off, "searchText": "software engineer"})
+        for j in d.get("jobPostings", []):
+            yield j["title"], f"{base}/{site}{j['externalPath']}", j.get("locationsText", "")
+
 def fetch(task):
     fn, slug = task
     try:
@@ -59,7 +85,8 @@ def fetch(task):
 def main():
     old = json.loads(STATE.read_text()) if STATE.exists() else {}
     now = int(time.time())
-    tasks = [(gh, s) for s in GREENHOUSE] + [(lv, s) for s in LEVER] + [(ab, s) for s in ASHBY]
+    tasks = [(gh, s) for s in GREENHOUSE] + [(lv, s) for s in LEVER] + [(ab, s) for s in ASHBY] \
+        + [(wk, s) for s in WORKABLE] + [(wd, s) for s in WORKDAY]
     with ThreadPoolExecutor(12) as ex:
         results = list(ex.map(fetch, tasks))
     jobs, dead = {}, []
@@ -68,7 +95,8 @@ def main():
         for title, url, loc in items:
             if not ROLE.search(title) or SKIP.search(title): continue
             if LOCATIONS and not any(k in loc.lower() for k in LOCATIONS): continue
-            jobs[url] = {"company": slug, "title": title, "url": url, "loc": loc,
+            if re.search(r"\b(us|usa|united states|canada|uk|europe|emea|latam)\b", loc, re.I) and "india" not in loc.lower(): continue
+            jobs[url] = {"company": slug.split("|")[0], "title": title, "url": url, "loc": loc,
                          "first_seen": old.get(url, {}).get("first_seen", now),
                          "fresher": bool(FRESHER.search(title)), "dev": bool(DEV.search(title))}
     STATE.write_text(json.dumps(jobs))
@@ -98,7 +126,7 @@ input{{padding:8px;width:100%;box-sizing:border-box;margin:8px 0}}a{{color:inher
 <script>function f(){{var q=document.getElementById('q').value.toLowerCase(),o=document.getElementById('fr').checked,d=document.getElementById('dv').checked;
 for(var r of document.querySelectorAll('#t tr'))r.style.display=(r.textContent.toLowerCase().includes(q)&&(!o||r.textContent.includes('fresher-likely'))&&(!d||r.dataset.dev=='1'))?'':'none'}}f()</script>"""
     (OUT / "index.html").write_text(page)
-    print(f"{len(rows)} jobs; {len(dead)} slugs failed: {', '.join(dead)}")
+    print(f"{len(rows)} jobs; {len(tasks)-len(dead)} sources OK, {len(dead)} failed (normal: slugs are tried on several boards)")
 
 if __name__ == "__main__":
     main()
