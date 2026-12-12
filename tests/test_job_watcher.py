@@ -1,14 +1,66 @@
 import unittest
+import csv
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
-from job_watcher import fetch, is_fresher_likely, is_software_dev, required_experience_years
+from job_watcher import (
+    build_tasks,
+    fetch,
+    is_fresher_likely,
+    is_software_dev,
+    load_mapped_sources,
+    required_experience_years,
+    wd,
+)
 
 
 class JobClassificationTests(unittest.TestCase):
     def test_fetch_keeps_job_description_for_experience_check(self):
         source = lambda _: [("Associate Software Engineer", "job-url", "India", "3 years experience")]
-        _, jobs, error = fetch((source, "example"))
+        _, _, jobs, error = fetch((source, "example", "Example Co"))
         self.assertIsNone(error)
         self.assertEqual(jobs[0][3], "3 years experience")
+
+    def test_mapped_sources_are_added_once_with_company_names(self):
+        mapped = load_mapped_sources()
+        tasks = build_tasks()
+        self.assertTrue(mapped)
+        task_keys = [(task[0], task[1]) for task in tasks]
+        for fetcher, board_id, company in mapped:
+            with self.subTest(company=company):
+                self.assertEqual(task_keys.count((fetcher, board_id)), 1)
+                task = tasks[task_keys.index((fetcher, board_id))]
+                self.assertEqual(task[2], company)
+
+    def test_mapping_rejects_unsupported_platform(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mapped.csv"
+            with path.open("w", encoding="utf-8", newline="") as output:
+                writer = csv.writer(output)
+                writer.writerow(("Company_Name", "ATS_Platform", "Board_ID"))
+                writer.writerow(("Example Co", "Unknown ATS", "example"))
+            with self.assertRaisesRegex(ValueError, "unsupported ATS platform"):
+                load_mapped_sources(path)
+
+    def test_workday_searches_engineer_developer_and_software_jobs_once(self):
+        searches = []
+        posting = {
+            "title": "Software Developer Intern",
+            "externalPath": "/job/1",
+            "locationsText": "India",
+            "bulletFields": [],
+        }
+
+        def fake_post(url, body):
+            searches.append(body["searchText"])
+            return {"jobPostings": [posting]}
+
+        with patch("job_watcher.post", side_effect=fake_post):
+            jobs = list(wd("example|wd1|careers"))
+
+        self.assertEqual(searches, ["engineer", "engineer", "engineer", "developer", "software"])
+        self.assertEqual(len(jobs), 1)
 
     def test_software_dev_filter_includes_related_technical_roles(self):
         for title in (

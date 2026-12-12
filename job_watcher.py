@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Fresher job watcher: polls public ATS APIs (Greenhouse/Lever/Ashby),
+"""Fresher job watcher: polls public ATS APIs (Greenhouse/Lever/Ashby/Workable/Workday),
 filters for dev roles, tracks first-seen time, writes docs/index.html."""
 import csv, json, re, time, html, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-# ---- EDIT ME: slugs are the name in the company's careers URL ----
+# ---- Built-in job boards; mapped_companies_only.csv adds more boards ----
 # boards.greenhouse.io/<slug> | jobs.lever.co/<slug> | jobs.ashbyhq.com/<slug>
 GREENHOUSE = """
 stripe airbnb databricks cloudflare datadog figma discord coinbase robinhood twilio okta elastic gitlab mongodb pinterest reddit lyft instacart dropbox asana toast brex vercel samsara airtable squarespace duolingo anthropic scaleai doordash affirm chime gusto webflow hubspot zendesk mixpanel amplitude newrelic pagerduty fivetran dbtlabs hashicorp confluent cockroachlabs singlestore grammarly carta lattice benchling flexport opendoor peloton etsy sofi marqeta billcom nerdwallet thumbtack bumble roblox riotgames epicgames unity3d glassdoor sumologic appian mercury gemini chainalysis ripple consensys alchemy anchorage fireblocks intercom gong monday snyk sentry launchdarkly postman browserstack phonepe groww razorpaysoftwareprivatelimited sprinklr innovaccer chargebee clevertap whatfix hasura vedantu cars24 urbancompany lenskart pinelabs slice navi jupiter fampay khatabook zetwerk dream11 coursera khanacademy mozilla algolia contentful miro monzo adyen checkoutcom deliveroo lucid smartsheet zoominfo yext sendbird stitchfix wayfair warbyparker quora scribd medium patreon substack wpengine digitalocean fastly netlify circleci harness sonarsource tailscale verkada anduril aurora nuro appliedintuition cohesity nutanix purestorage netskope zscaler sentinelone rubrik snowflake cloudera druva icertis freshworks zoho yellowai gupshup moengage netcore capillary mindtree mpl winzo vahan ather rapido ola uber lime bird navan expensify ramp gocardless wise truelayer plaid payoneer paysafe checkout rapyd stytch auth0 workos
@@ -65,7 +65,7 @@ PREFERRED_EXPERIENCE = re.compile(r"preferred|preferably|nice to have|bonus|desi
 HOURS_NEW = 48
 OUT = Path("docs"); OUT.mkdir(exist_ok=True)
 STATE = OUT / "jobs.json"
-COMPANY_CSV = Path("india_fresher_tech_companies_700.csv")
+MAPPED_COMPANIES_CSV = Path("mapped_companies_only.csv")
 
 def get(url):
     req = urllib.request.Request(url, headers={"User-Agent": "job-watcher/1.0"})
@@ -99,12 +99,64 @@ def wk(s):
 def wd(s):
     t, n, site = s.split("|")
     base = f"https://{t}.{n}.myworkdayjobs.com"
-    for off in range(0, 60, 20):
-        d = post(f"{base}/wday/cxs/{t}/{site}/jobs",
-                 {"appliedFacets": {}, "limit": 20, "offset": off, "searchText": "engineer"})
-        for j in d.get("jobPostings", []):
-            details = " ".join(str(value) for value in (j.get("bulletFields", []) or []))
-            yield j["title"], f"{base}/{site}{j['externalPath']}", j.get("locationsText", ""), details
+    queries = [("engineer", range(0, 60, 20)), ("developer", (0,)), ("software", (0,))]
+    seen = set()
+    for query, offsets in queries:
+        for off in offsets:
+            d = post(f"{base}/wday/cxs/{t}/{site}/jobs",
+                     {"appliedFacets": {}, "limit": 20, "offset": off, "searchText": query})
+            for j in d.get("jobPostings", []):
+                url = f"{base}/{site}{j['externalPath']}"
+                if url in seen:
+                    continue
+                seen.add(url)
+                details = " ".join(str(value) for value in (j.get("bulletFields", []) or []))
+                yield j["title"], url, j.get("locationsText", ""), details
+
+ATS_FETCHERS = {
+    "greenhouse": gh,
+    "lever": lv,
+    "ashby": ab,
+    "workable": wk,
+    "workday": wd,
+}
+
+def load_mapped_sources(path=MAPPED_COMPANIES_CSV):
+    with path.open(encoding="utf-8-sig", newline="") as source:
+        reader = csv.DictReader(source)
+        required = {"Company_Name", "ATS_Platform", "Board_ID"}
+        if not required.issubset(reader.fieldnames or []):
+            raise ValueError(f"{path} must contain columns: {', '.join(sorted(required))}")
+
+        sources = []
+        for line, row in enumerate(reader, start=2):
+            company = (row.get("Company_Name") or "").strip()
+            platform = (row.get("ATS_Platform") or "").strip().lower()
+            board_id = (row.get("Board_ID") or "").strip()
+            if not company or not platform or not board_id:
+                raise ValueError(f"{path}:{line} has an empty company, platform, or board ID")
+            fetcher = ATS_FETCHERS.get(platform)
+            if fetcher is None:
+                raise ValueError(f"{path}:{line} has unsupported ATS platform {platform!r}")
+            if platform == "workday":
+                parts = board_id.split("|")
+                if (len(parts) != 3 or not re.fullmatch(r"[A-Za-z0-9-]+", parts[0])
+                        or not re.fullmatch(r"wd\d+", parts[1])
+                        or not re.fullmatch(r"[A-Za-z0-9_-]+", parts[2])):
+                    raise ValueError(f"{path}:{line} has invalid Workday board ID {board_id!r}")
+            elif not re.fullmatch(r"[A-Za-z0-9._-]+", board_id):
+                raise ValueError(f"{path}:{line} has invalid {platform} board ID {board_id!r}")
+            sources.append((fetcher, board_id, company))
+    return sources
+
+def build_tasks(mapped_path=MAPPED_COMPANIES_CSV):
+    built_in = ([(gh, s) for s in GREENHOUSE] + [(lv, s) for s in LEVER]
+                + [(ab, s) for s in ASHBY] + [(wk, s) for s in WORKABLE]
+                + [(wd, s) for s in WORKDAY])
+    tasks = {(fn, slug): [fn, slug, slug.split("|")[0]] for fn, slug in built_in}
+    for fn, slug, company in load_mapped_sources(mapped_path):
+        tasks[(fn, slug)] = [fn, slug, company]
+    return [tuple(task) for task in tasks.values()]
 
 def plain_text(value):
     value = html.unescape(re.sub(r"<[^>]*>", " ", str(value or "")))
@@ -128,42 +180,30 @@ def is_fresher_likely(title, description):
     has_fresher_signal = bool(FRESHER.search(title) or DESCRIPTION_FRESHER.search(text))
     return required_experience_years(text) <= 1 and has_fresher_signal
 
-def load_company_directory(path=COMPANY_CSV):
-    with path.open(encoding="utf-8-sig", newline="") as source:
-        return list(csv.DictReader(source))
-
-def write_company_directory():
-    companies = load_company_directory()
-    (OUT / "companies.json").write_text(
-        json.dumps(companies, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    return len(companies)
-
 def fetch(task):
-    fn, slug = task
+    fn, slug, company = task
     try:
-        return slug, [(t, u, l, d) for t, u, l, d in fn(slug)], None
+        return slug, company, [(t, u, l, d) for t, u, l, d in fn(slug)], None
     except Exception as e:
-        return slug, [], str(e)[:60]
+        return slug, company, [], str(e)[:60]
 
 def main():
     old = json.loads(STATE.read_text()) if STATE.exists() else {}
     now = int(time.time())
-    tasks = [(gh, s) for s in GREENHOUSE] + [(lv, s) for s in LEVER] + [(ab, s) for s in ASHBY] \
-        + [(wk, s) for s in WORKABLE] + [(wd, s) for s in WORKDAY]
+    tasks = build_tasks()
     with ThreadPoolExecutor(12) as ex:
         results = list(ex.map(fetch, tasks))
     jobs, dead = {}, []
-    for slug, items, err in results:
-        if err: dead.append(f"{slug} ({err})"); continue
+    for slug, company, items, err in results:
+        if err: dead.append(f"{company} ({err})"); continue
         for title, url, loc, description in items:
             if not is_software_dev(title): continue
             if LOCATIONS and not any(k in loc.lower() for k in LOCATIONS): continue
             if re.search(r"\b(us|usa|united states|canada|uk|europe|emea|latam)\b", loc, re.I) and "india" not in loc.lower(): continue
-            jobs[url] = {"company": slug.split("|")[0], "title": title, "url": url, "loc": loc,
+            jobs[url] = {"company": company, "title": title, "url": url, "loc": loc,
                          "first_seen": old.get(url, {}).get("first_seen", now),
                          "fresher": is_fresher_likely(title, description), "dev": True}
     STATE.write_text(json.dumps(jobs))
-    company_count = write_company_directory()
     rows = sorted(jobs.values(), key=lambda j: -j["first_seen"])
     tr = ""
     for j in rows:
@@ -182,56 +222,19 @@ table{{border-collapse:collapse;width:100%}}td{{padding:6px;border-bottom:1px so
 .hot{{background:#2a9d4f22}}.n{{background:#2a9d4f;color:#fff;padding:1px 5px;border-radius:4px}}
 .f{{background:#e9a50033;padding:1px 5px;border-radius:4px;font-weight:500}}
 input{{padding:8px;width:100%;box-sizing:border-box;margin:8px 0}}a{{color:inherit}}
-summary{{cursor:pointer;font-weight:600;margin:18px 0 8px}}#company-results{{max-height:60vh;overflow:auto}}
 </style>
 <h2>Fresher dev jobs ({len(rows)})</h2>
-<small>Updated {time.strftime("%d %b %Y %H:%M", time.gmtime(now + 19800))} IST &middot; {len(tasks) - len(dead)} companies checked</small>
-<details id=company-directory><summary>Browse {company_count} additional tech-company candidates (loaded on demand)</summary>
-<small>Candidate list only; current openings and fresher eligibility are not verified.</small>
-<input id=cq placeholder="Search company, roles, category, or keywords..." oninput="filterCompanies()">
-<div id=company-status></div><div id=company-results></div></details>
+<small>Updated {time.strftime("%d %b %Y %H:%M", time.gmtime(now + 19800))} IST &middot; {len(tasks) - len(dead)} sources checked</small>
 <input id=q placeholder="Filter: company, title, location..." oninput="f()">
 <label><input type=checkbox id=dv onchange="f()" style="width:auto" checked> software dev only</label> &nbsp;
 <label><input type=checkbox id=fr onchange="f()" style="width:auto"> fresher-likely only</label>
 <table id=t>{tr}</table>
-<script>
-var companies=null;
-document.getElementById('company-directory').addEventListener('toggle',function(){{
- if(this.open&&companies===null){{document.getElementById('company-status').textContent='Loading company list...';
- fetch('companies.json').then(function(r){{if(!r.ok)throw Error('HTTP '+r.status);return r.json()}})
- .then(function(data){{companies=data;filterCompanies()}})
- .catch(function(e){{document.getElementById('company-status').textContent='Could not load company list: '+e.message}})}}
-}});
-function filterCompanies(){{
- if(!companies)return;
- var q=document.getElementById('cq').value.toLowerCase(),matches=companies.filter(function(c){{
-  return Object.keys(c).some(function(k){{return String(c[k]).toLowerCase().includes(q)}});
- }});
- var results=document.getElementById('company-results'),table=document.createElement('table');
- var body=document.createElement('tbody');table.appendChild(body);
- matches.slice(0,100).forEach(function(c){{
-  var row=document.createElement('tr');
-  [c.Company_Name,c.Category,c.Target_Roles,c.Fresher_Hiring_Status,c.India_Locations,
-   c.Suggested_Search_Keywords,c.Source_Note].forEach(function(value){{
-   var cell=document.createElement('td');cell.textContent=value||'';row.appendChild(cell);
-  }});
-  var linkCell=document.createElement('td'),link=document.createElement('a');
-  var careersUrl=String(c.Careers_Search_Link||'');
-  if(/^https?:\\/\\//i.test(careersUrl)){{
-   link.href=careersUrl;link.textContent='Search careers';link.target='_blank';
-   link.rel='noopener noreferrer';linkCell.appendChild(link);
-  }}
-  row.appendChild(linkCell);body.appendChild(row);
- }});
- results.replaceChildren(table);
- document.getElementById('company-status').textContent='Showing '+Math.min(matches.length,100)+' of '+matches.length+' matches'+(matches.length>100?' (search to narrow results).':'');
-}}
-function f(){{var q=document.getElementById('q').value.toLowerCase(),o=document.getElementById('fr').checked,d=document.getElementById('dv').checked;
+<script>function f(){{var q=document.getElementById('q').value.toLowerCase(),o=document.getElementById('fr').checked,d=document.getElementById('dv').checked;
 for(var r of document.querySelectorAll('#t tr'))r.style.display=(r.textContent.toLowerCase().includes(q)&&(!o||r.dataset.fresher=='1')&&(!d||r.dataset.dev=='1'))?'':'none'}}f()
 </script>"""
     (OUT / "index.html").write_text(page)
-    print(f"{len(rows)} jobs; {len(tasks)-len(dead)} sources OK, {len(dead)} failed; "
-          f"{company_count} company candidates exported (normal: slugs are tried on several boards)")
+    print(f"{len(rows)} jobs; {len(tasks)-len(dead)} sources OK, {len(dead)} failed "
+          "(normal: some board IDs are unavailable or have changed)")
 
 if __name__ == "__main__":
     main()
